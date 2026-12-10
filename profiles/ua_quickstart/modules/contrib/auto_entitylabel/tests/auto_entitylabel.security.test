@@ -1,0 +1,528 @@
+<?php
+
+/**
+ * @file
+ * Security tests for the Automatic Entity Label module.
+ */
+
+/**
+ * Tests that token values are never executed as PHP in label patterns.
+ */
+class AutoEntityLabelSecurityTestCase extends DrupalWebTestCase {
+
+  /**
+   * The content type used for the generated entities.
+   *
+   * @var object
+   */
+  protected $contentType;
+
+  /**
+   * {@inheritdoc}
+   */
+  public static function getInfo() {
+    return array(
+      'name' => 'Automatic Entity Label PHP pattern security',
+      'description' => 'Ensures user supplied token values are not evaluated as PHP when a bundle uses a PHP label pattern.',
+      'group' => 'Automatic Entity Label',
+    );
+  }
+
+  /**
+   * {@inheritdoc}
+   */
+  public function setUp() {
+    parent::setUp('token', 'comment', 'auto_entitylabel');
+    $this->contentType = $this->drupalCreateContentType();
+    $key = 'node_' . $this->contentType->type;
+    // Force an automatic label and enable PHP evaluation for the bundle, the
+    // configuration an administrator sets up on admin/structure/auto-label.
+    variable_set('auto_entitylabel_' . $key, AUTO_ENTITYLABEL_ENABLED);
+    variable_set('auto_entitylabel_php_' . $key, 1);
+  }
+
+  /**
+   * Runs the label generator for a given pattern and node title.
+   *
+   * @param string $pattern
+   *   The administrator defined label pattern.
+   * @param string $title
+   *   The node title, which stands in for attacker controlled input.
+   *
+   * @return string
+   *   The generated label.
+   */
+  protected function generateLabel($pattern, $title) {
+    variable_set('auto_entitylabel_pattern_node_' . $this->contentType->type, $pattern);
+    $node = $this->drupalCreateNode(array(
+      'type' => $this->contentType->type,
+      'title' => 'placeholder',
+    ));
+    $node->title = $title;
+    auto_entitylabel_set_title($node, 'node');
+    return $node->title;
+  }
+
+  /**
+   * A PHP payload in a token value must not be executed.
+   */
+  public function testPhpPayloadInTokenValueIsNotExecuted() {
+    // The pattern references the title token and the bundle evaluates PHP, so
+    // under the vulnerable ordering the title is substituted before eval() and
+    // the embedded PHP runs. "1337" only appears if 7 * 191 was evaluated.
+    $label = $this->generateLabel('Title: [node:title]', '<?php print(7 * 191); ?>');
+    $this->assertTrue(
+      strpos($label, '1337') === FALSE,
+      'PHP embedded in the node title was not executed. Generated label: ' . var_export($label, TRUE)
+    );
+  }
+
+  /**
+   * A PHP payload in a token used inside the PHP code must not be executed.
+   */
+  public function testPhpPayloadInTokenInsidePhpCodeIsNotExecuted() {
+    $patterns = array(
+      "<?php return 'Title: [node:title]'; ?>",
+      '<?php return "Title: [node:title]"; ?>',
+      '<?php return "Title: [node:title] for {$entity->type}"; ?>',
+      '<?php return [node:title]; ?>',
+    );
+    $payloads = array(
+      "'; return 7 * 191; '",
+      '"; return 7 * 191; "',
+      '{${print(7 * 191)}}',
+      '7 * 191',
+    );
+    foreach ($patterns as $pattern) {
+      foreach ($payloads as $payload) {
+        $label = $this->generateLabel($pattern, $payload);
+        $this->assertTrue(
+          strpos($label, '1337') === FALSE && strpos($label, $payload) !== FALSE,
+          format_string('Pattern @pattern kept the title @payload as text. Generated label: @label', array(
+            '@pattern' => $pattern,
+            '@payload' => $payload,
+            '@label' => var_export($label, TRUE),
+          ))
+        );
+      }
+    }
+  }
+
+  /**
+   * Tokens can still drive the logic of a PHP pattern.
+   */
+  public function testTokenInPhpLogicStillWorks() {
+    // The pattern documented in README.txt: the token value decides which
+    // label is generated, so it has to be replaced before the PHP runs.
+    $pattern = "<?php\n  \$token = '[node:title]';\nif (empty(\$token)) {\n  return '[node:content-type:machine-name]';\n}\nelse {\n  return \$token;\n}\n?>";
+    $this->assertEqual($this->generateLabel($pattern, "O'Brien"), "O'Brien", 'A token value is available to the PHP code of the pattern.');
+    $this->assertEqual($this->generateLabel($pattern, ''), $this->contentType->type, 'An empty token value is seen as empty by the PHP code of the pattern.');
+  }
+
+  /**
+   * A token value in a heredoc or nowdoc must not end the string.
+   */
+  public function testPhpPayloadInHeredocIsNotExecuted() {
+    $patterns = array(
+      "<?php return <<<EOT\nTitle: [node:title]\nEOT;\n?>",
+      "<?php return <<<'EOT'\nTitle: [node:title]\nEOT;\n?>",
+    );
+    $payloads = array(
+      "x\nEOT;\nreturn 7 * 191;\n//",
+      '{${print(7 * 191)}}',
+      '$entity',
+    );
+    foreach ($patterns as $pattern) {
+      foreach ($payloads as $payload) {
+        $label = $this->generateLabel($pattern, $payload);
+        $this->assertTrue(
+          strpos($label, '1337') === FALSE && strpos($label, 'Title:') === 0,
+          format_string('Pattern @pattern kept the title @payload as text. Generated label: @label', array(
+            '@pattern' => $pattern,
+            '@payload' => $payload,
+            '@label' => var_export($label, TRUE),
+          ))
+        );
+      }
+    }
+  }
+
+  /**
+   * A brace in a token value must not start complex string syntax.
+   */
+  public function testBraceInTokenValueStaysText() {
+    $patterns = array(
+      '<?php return "Title: [node:title]$language}"; ?>',
+      "<?php return <<<EOT\nTitle: [node:title]\$language}\nEOT;\n?>",
+    );
+    foreach ($patterns as $pattern) {
+      $label = $this->generateLabel($pattern, '{');
+      $this->assertTrue(
+        strpos($label, 'Title: {') === 0 && substr($label, -1) === '}',
+        format_string('Pattern @pattern kept the brace as text. Generated label: @label', array(
+          '@pattern' => $pattern,
+          '@label' => var_export($label, TRUE),
+        ))
+      );
+    }
+  }
+
+  /**
+   * A token value in a PHP comment must not end the comment.
+   */
+  public function testPhpPayloadInCommentIsNotExecuted() {
+    $label = $this->generateLabel("<?php // [node:title]\nreturn 'ok'; ?>", "\nreturn 7 * 191;");
+    $this->assertEqual($label, 'ok', 'A token value in a line comment was left out.');
+    $label = $this->generateLabel("<?php /* [node:title] */ return 'ok'; ?>", '*/ return 7 * 191; /*');
+    $this->assertEqual($label, 'ok', 'A token value in a block comment was left out.');
+  }
+
+  /**
+   * A token value in a backtick string must not reach the code or the shell.
+   */
+  public function testTokenInBacktickStringIsLeftOut() {
+    // Only the generated code is checked, so no shell command is run.
+    $payload = '` . (7 * 191) . `';
+    $node = $this->drupalCreateNode(array(
+      'type' => $this->contentType->type,
+      'title' => $payload,
+    ));
+    $code = _auto_entitylabel_php_token_replace('<?php return `echo [node:title]`; ?>', array('node' => $node), array(
+      'sanitize' => FALSE,
+      'clear' => TRUE,
+      'language' => NULL,
+    ));
+    $this->assertTrue(
+      strpos($code, '7 * 191') === FALSE && strpos($code, '`echo `') !== FALSE,
+      'A token value in a backtick string was left out. Generated code: ' . var_export($code, TRUE)
+    );
+  }
+
+  /**
+   * A token used as a variable inside a string must not end the string.
+   */
+  public function testTokenAsVariableInStringIsLeftOut() {
+    $patterns = array(
+      '<?php return "Title: $[node:title]"; ?>',
+      "<?php return <<<EOT\nTitle: \$[node:title]\nEOT;\n?>",
+    );
+    $payloads = array(
+      '" . (7 * 191) . "',
+      "x\nEOT;\nreturn 7 * 191;\n//",
+    );
+    foreach ($patterns as $pattern) {
+      foreach ($payloads as $payload) {
+        $node = $this->drupalCreateNode(array(
+          'type' => $this->contentType->type,
+          'title' => $payload,
+        ));
+        $code = _auto_entitylabel_php_token_replace($pattern, array('node' => $node), array(
+          'sanitize' => FALSE,
+          'clear' => TRUE,
+          'language' => NULL,
+        ));
+        $this->assertTrue(
+          strpos($code, '7 * 191') === FALSE,
+          format_string('Pattern @pattern left the title @payload out. Generated code: @code', array(
+            '@pattern' => $pattern,
+            '@payload' => $payload,
+            '@code' => var_export($code, TRUE),
+          ))
+        );
+      }
+    }
+  }
+
+  /**
+   * A token used as a variable inside a backtick string must be left out.
+   */
+  public function testTokenAsVariableInBacktickStringIsLeftOut() {
+    // Only the generated code is checked, so no shell command is run.
+    $node = $this->drupalCreateNode(array(
+      'type' => $this->contentType->type,
+      'title' => '` . (7 * 191) . `{${print(7 * 191)}}',
+    ));
+    $code = _auto_entitylabel_php_token_replace('<?php return `echo $[node:title]`; ?>', array('node' => $node), array(
+      'sanitize' => FALSE,
+      'clear' => TRUE,
+      'language' => NULL,
+    ));
+    $this->assertTrue(
+      strpos($code, '7 * 191') === FALSE,
+      'A token used as a variable in a backtick string was left out. Generated code: ' . var_export($code, TRUE)
+    );
+  }
+
+  /**
+   * A token whose value would become a name makes the pattern be refused.
+   */
+  public function testTokenAsNameIsRefused() {
+    $node = $this->drupalCreateNode(array(
+      'type' => $this->contentType->type,
+      'title' => 'time',
+    ));
+    $patterns = array(
+      '<?php return ${[node:title]}; ?>',
+      '<?php return [node:title](); ?>',
+      '<?php return [node:title] (); ?>',
+      '<?php return $entity->{[node:title]}; ?>',
+      '<?php return $entity->[node:title]; ?>',
+      '<?php return [node:title]::x(); ?>',
+      '<?php return new [node:title](); ?>',
+      '<?php return $[node:title]; ?>',
+    );
+    foreach ($patterns as $pattern) {
+      $code = _auto_entitylabel_php_token_replace($pattern, array('node' => $node), array(
+        'sanitize' => FALSE,
+        'clear' => TRUE,
+        'language' => NULL,
+      ));
+      $this->assertIdentical($code, FALSE, format_string('Pattern @pattern was refused. Generated code: @code', array(
+        '@pattern' => $pattern,
+        '@code' => var_export($code, TRUE),
+      )));
+    }
+
+    // A refused pattern is not evaluated and leaves the label empty.
+    $label = $this->generateLabel('<?php return [node:title](); ?>', 'time');
+    $this->assertIdentical($label, '', 'A refused pattern left the label empty. Generated label: ' . var_export($label, TRUE));
+
+    // Tokens used as values in bare PHP code still work.
+    $label = $this->generateLabel('<?php return strtoupper([node:title]) . "-" . [node:title]; ?>', 'time');
+    $this->assertIdentical($label, 'TIME-time', 'A token used as a function argument and as a value still works.');
+
+    // A call on a parenthesized token is refused as well.
+    foreach (array('<?php return ([node:title])(); ?>', '<?php return (([node:title]))(); ?>') as $pattern) {
+      $code = _auto_entitylabel_php_token_replace($pattern, array('node' => $node), array(
+        'sanitize' => FALSE,
+        'clear' => TRUE,
+        'language' => NULL,
+      ));
+      $this->assertIdentical($code, FALSE, format_string('Pattern @pattern was refused. Generated code: @code', array(
+        '@pattern' => $pattern,
+        '@code' => var_export($code, TRUE),
+      )));
+    }
+  }
+
+  /**
+   * A token right after an odd number of backslashes in a string is refused.
+   */
+  public function testTokenAfterBackslashIsRefused() {
+    // "BS" stands for a single backslash in the patterns below.
+    $patterns = array(
+      '<?php return "BS[node:title]"; ?>' => '".print(7 * 191);//',
+      "<?php return 'BS[node:title]'; ?>" => "'.print(7 * 191);//",
+      '<?php return "x {$entity->type} BS[node:title]"; ?>' => '".print(7 * 191);//',
+      "<?php return <<<EOT\nC:BS[node:title]\nEOT;\n?>" => '${print(7 * 191)}',
+      '<?php return "C:BSFilesBS[node:title]"; ?>' => '".print(7 * 191);//',
+      '<?php return "BSBSBS[node:title]"; ?>' => '".print(7 * 191);//',
+    );
+    foreach ($patterns as $pattern => $payload) {
+      $pattern = strtr($pattern, array('BS' => '\\'));
+      $node = $this->drupalCreateNode(array(
+        'type' => $this->contentType->type,
+        'title' => $payload,
+      ));
+      $code = _auto_entitylabel_php_token_replace($pattern, array('node' => $node), array(
+        'sanitize' => FALSE,
+        'clear' => TRUE,
+        'language' => NULL,
+      ));
+      $this->assertIdentical($code, FALSE, format_string('Pattern @pattern was refused. Generated code: @code', array(
+        '@pattern' => $pattern,
+        '@code' => var_export($code, TRUE),
+      )));
+    }
+
+    // A refused pattern is not evaluated and leaves the label empty.
+    $label = $this->generateLabel(strtr('<?php return "BS[node:title]"; ?>', array('BS' => '\\')), '".print(7 * 191);//');
+    $this->assertIdentical($label, '', 'A refused pattern left the label empty. Generated label: ' . var_export($label, TRUE));
+
+    // An even number of backslashes and a nowdoc, which has no escapes, still
+    // work and keep the value as text.
+    $patterns = array(
+      '<?php return "BSBS[node:title]"; ?>' => 'BS".print(7 * 191);//',
+      "<?php return 'BSBS[node:title]'; ?>" => "BS'.print(7 * 191);//",
+      "<?php return <<<'EOT'\nC:BS[node:title]\nEOT;\n?>" => 'C:BS".print(7 * 191);//',
+    );
+    foreach ($patterns as $pattern => $expected) {
+      $pattern = strtr($pattern, array('BS' => '\\'));
+      $expected = strtr($expected, array('BS' => '\\'));
+      $payload = $expected[0] == 'C' ? '".print(7 * 191);//' : substr($expected, 1);
+      $label = $this->generateLabel($pattern, $payload);
+      $this->assertIdentical($label, $expected, format_string('Pattern @pattern kept the value as text. Generated label: @label', array(
+        '@pattern' => $pattern,
+        '@label' => var_export($label, TRUE),
+      )));
+    }
+  }
+
+  /**
+   * A token at the start of a heredoc or nowdoc line is refused.
+   */
+  public function testTokenAtHeredocLineStartIsRefused() {
+    $payload = 'EOT.(7*191);exit;//';
+    $patterns = array(
+      "<?php return <<<EOT\n[node:title]\nEOT;\n?>",
+      "<?php return <<<'EOT'\n[node:title]\nEOT;\n?>",
+      "<?php return <<<EOT\nTitle:\n  [node:title]\nEOT;\n?>",
+      "<?php return <<<'EOT'\nTitle:\n\t[node:title]\nEOT;\n?>",
+      "<?php return <<<EOT\n{\$entity->type}\n[node:title]\nEOT;\n?>",
+    );
+    foreach ($patterns as $pattern) {
+      $node = $this->drupalCreateNode(array(
+        'type' => $this->contentType->type,
+        'title' => $payload,
+      ));
+      $code = _auto_entitylabel_php_token_replace($pattern, array('node' => $node), array(
+        'sanitize' => FALSE,
+        'clear' => TRUE,
+        'language' => NULL,
+      ));
+      $this->assertIdentical($code, FALSE, format_string('Pattern @pattern was refused. Generated code: @code', array(
+        '@pattern' => $pattern,
+        '@code' => var_export($code, TRUE),
+      )));
+    }
+
+    $label = $this->generateLabel("<?php return <<<EOT\n[node:title]\nEOT;\n?>", $payload);
+    $this->assertIdentical($label, '', 'A refused pattern left the label empty. Generated label: ' . var_export($label, TRUE));
+
+    // A token later on a heredoc or nowdoc line still works.
+    foreach (array("<<<EOT", "<<<'EOT'") as $start) {
+      $label = $this->generateLabel("<?php return $start\nTitle: [node:title]\nEOT;\n?>", $payload);
+      $this->assertIdentical($label, 'Title: ' . $payload, format_string('A token after text on a @start line kept the value as text. Generated label: @label', array(
+        '@start' => $start,
+        '@label' => var_export($label, TRUE),
+      )));
+    }
+  }
+
+  /**
+   * Tokens in user data returned by the PHP code must not be replaced.
+   */
+  public function testTokensInPhpOutputAreNotReplaced() {
+    $label = $this->generateLabel('<?php return $entity->title; ?>', '[site:name]');
+    $this->assertEqual($label, '[site:name]', 'A token in user data returned by the PHP code was kept as text.');
+  }
+
+  /**
+   * A placeholder followed by a digit must not be read as another placeholder.
+   */
+  public function testTokenFollowedByDigitKeepsTheDigit() {
+    // [node:title] is the first token and the unknown tokens, which are
+    // cleared, are the next ten, so [node:aelnone1] followed by "0" would read
+    // as the eleventh placeholder if placeholder numbers were not closed.
+    $pattern = '[node:title]-[node:aelnone1]0';
+    for ($i = 2; $i <= 10; $i++) {
+      $pattern .= '[node:aelnone' . $i . ']';
+    }
+    $this->assertEqual($this->generateLabel($pattern, 'T'), 'T-0', 'The digit after a token was kept.');
+  }
+
+  /**
+   * A PHP pattern is not evaluated when the PHP tokenizer is not available.
+   */
+  public function testPhpPatternIsNotEvaluatedWithoutTokenizer() {
+    $type = $this->contentType->type;
+    variable_set('auto_entitylabel_pattern_node_' . $type, '<?php return $entity->title . "[node:type]" . (7 * 191); ?>');
+    $node = $this->drupalCreateNode(array(
+      'type' => $type,
+      'title' => 'placeholder',
+    ));
+    $node->title = '[site:name]';
+    $available = &drupal_static('_auto_entitylabel_php_tokenizer_available');
+    $available = FALSE;
+    auto_entitylabel_set_title($node, 'node');
+    drupal_static_reset('_auto_entitylabel_php_tokenizer_available');
+    $this->assertEqual($node->title, '', 'Without the tokenizer the PHP pattern was not evaluated and the label was left empty.');
+  }
+
+  /**
+   * Users who can use PHP for label patterns see why a pattern was skipped.
+   */
+  public function testSkippedPhpPatternShowsMessage() {
+    global $user;
+    $original_user = $user;
+    $pattern = '<?php return [node:title](); ?>';
+
+    // The test runs as user 1, who has the "use PHP for label patterns"
+    // permission.
+    drupal_get_messages();
+    $this->generateLabel($pattern, 'phpversion');
+    $messages = drupal_get_messages('error');
+    $this->assertTrue(!empty($messages['error']), 'A user who can use PHP for label patterns was told that the pattern was not evaluated.');
+
+    $available = &drupal_static('_auto_entitylabel_php_tokenizer_available');
+    $available = FALSE;
+    $this->generateLabel('<?php return "x"; ?>', 'x');
+    $messages = drupal_get_messages('error');
+    $this->assertTrue(!empty($messages['error']), 'A user who can use PHP for label patterns was told that the tokenizer is missing.');
+
+    // Users without the permission get no message.
+    $user = drupal_anonymous_user();
+    $this->generateLabel($pattern, 'phpversion');
+    $messages = drupal_get_messages('error');
+    $this->assertTrue(empty($messages['error']), 'A user who cannot use PHP for label patterns got no message.');
+    $user = $original_user;
+
+    // The status report warns while the tokenizer is missing.
+    module_load_install('auto_entitylabel');
+    $requirements = auto_entitylabel_requirements('runtime');
+    $this->assertEqual($requirements['auto_entitylabel_tokenizer']['severity'], REQUIREMENT_WARNING, 'The status report warns that the tokenizer is missing.');
+    drupal_static_reset('_auto_entitylabel_php_tokenizer_available');
+    $requirements = auto_entitylabel_requirements('runtime');
+    $this->assertTrue(empty($requirements['auto_entitylabel_tokenizer']), 'The status report has no warning while the tokenizer is available.');
+  }
+
+  /**
+   * PHP in a comment body is not executed through a comment subject pattern.
+   */
+  public function testPhpPayloadInCommentBodyIsNotExecuted() {
+    // The configuration from the original report: the comment subject is
+    // generated from the comment body with PHP evaluation enabled.
+    $type = $this->contentType->type;
+    $key = 'comment_comment_node_' . $type;
+    variable_set('auto_entitylabel_' . $key, AUTO_ENTITYLABEL_ENABLED);
+    variable_set('auto_entitylabel_php_' . $key, 1);
+    variable_set('auto_entitylabel_pattern_' . $key, '[comment:body]');
+    $node = $this->drupalCreateNode(array('type' => $type));
+    $comment = (object) array(
+      'cid' => NULL,
+      'nid' => $node->nid,
+      'pid' => 0,
+      'uid' => 0,
+      'node_type' => 'comment_node_' . $type,
+      'subject' => '',
+      'language' => LANGUAGE_NONE,
+      'comment_body' => array(
+        LANGUAGE_NONE => array(
+          array(
+            'value' => '<?php print 7 * 191; ?>',
+            'format' => filter_fallback_format(),
+          ),
+        ),
+      ),
+    );
+    comment_save($comment);
+    $comment = comment_load($comment->cid, TRUE);
+    $this->assertTrue(
+      strpos($comment->subject, '1337') === FALSE,
+      'PHP in the comment body was not executed. Generated subject: ' . var_export($comment->subject, TRUE)
+    );
+  }
+
+  /**
+   * A benign PHP-enabled pattern still produces the expected label.
+   */
+  public function testLegitimatePhpPatternStillWorks() {
+    $label = $this->generateLabel('[node:title]', 'Hello world');
+    $this->assertEqual(
+      $label,
+      'Hello world',
+      'A PHP-enabled pattern still resolves tokens to their plain text value.'
+    );
+  }
+
+}
