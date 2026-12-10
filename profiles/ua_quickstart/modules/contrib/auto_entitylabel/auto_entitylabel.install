@@ -6,6 +6,23 @@
  */
 
 /**
+ * Implements hook_requirements().
+ */
+function auto_entitylabel_requirements($phase) {
+  $requirements = array();
+  if ($phase == 'runtime' && !_auto_entitylabel_php_tokenizer_available()) {
+    $t = get_t();
+    $requirements['auto_entitylabel_tokenizer'] = array(
+      'title' => $t('Automatic Entity Label'),
+      'value' => $t('PHP tokenizer extension not available'),
+      'description' => $t('PHP label patterns are not evaluated without the PHP tokenizer extension, so their labels are left empty.'),
+      'severity' => REQUIREMENT_WARNING,
+    );
+  }
+  return $requirements;
+}
+
+/**
  * Implements hook_install().
  */
 function auto_entitylabel_install() {

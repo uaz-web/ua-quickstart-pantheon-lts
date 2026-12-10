@@ -95,9 +95,21 @@ Two variables are available for use:
 - $entity : the entity for which the label is generated
 - $language : the intended language of the label
 
-You can also combine tokens with PHP evaluation. Be aware that this can lead to
-security holes if you use textual values provided by users. If in doubt, avoid
-combining tokens with php evaluation.
+You can also combine tokens with PHP evaluation. Token values are inserted as
+data, never as code. Patterns that use a token as a name, right after a
+backslash in a string or at the start of a heredoc line are not evaluated. PHP
+patterns need PHP's tokenizer extension.
+
+Tokens in a PHP pattern are inserted as text, so use them where a quoted
+string or a number could go, for example:
+  <?php return strtoupper('[node:title]'); ?>
+  <?php return [node:nid] > 100 ? 'New' : 'Old'; ?>
+A token's value is never read as PHP, so a value such as false or 1,2,3
+stays text.
+The label is left empty if the pattern uses a token as part of a function
+or variable name, such as <?php return mymodule_[node:type]_label(); ?>,
+right after a backslash in a quoted string, or at the start of a line in a
+heredoc, and for every PHP pattern if PHP's tokenizer extension is missing.
 
 Here is an example, which sets an entity label to the value of a field
 (field_testnumber), or the entity bundle (node type) if the field value is

@@ -6,9 +6,8 @@ configure = admin/structure/auto-label
 
 dependencies[] = entity
 
-; Information added by Drupal.org packaging script on 2017-04-26
-version = "7.x-1.4"
-core = "7.x"
-project = "auto_entitylabel"
-datestamp = "1493219646"
+files[] = tests/auto_entitylabel.security.test
 
+version = 7.x-1.5
+project = auto_entitylabel
+datestamp = 1796847929

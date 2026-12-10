@@ -1,0 +1,6 @@
+Automatic Entity Label 7.x-1.x, xxxx-xx-xx (development version)
+-----------------------
+
+Automatic Entity Label 7.x-1.5, 2026-12-09
+-----------------------
+- Security: Fixed arbitrary PHP execution; insecure PHP label patterns now leave the label empty, see README.txt.

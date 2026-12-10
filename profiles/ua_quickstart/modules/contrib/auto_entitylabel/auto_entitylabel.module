@@ -404,21 +404,52 @@ function auto_entitylabel_operations_update($nodes) {
  *   A title string
  */
 function _auto_entitylabel_patternprocessor($pattern, $entity, $entity_type, $language = LANGUAGE_NONE) {
-  // Replace tokens.
   $info = entity_get_info($entity_type);
   $languages = language_list();
   $language_obj = $language == LANGUAGE_NONE ? NULL : $languages[$language];
   $token_data = isset($info['token type']) ? array($info['token type'] => $entity) : array();
-  $output = token_replace($pattern, $token_data, array(
+
+  $options = array(
     'sanitize' => FALSE,
     'clear' => TRUE,
     'language' => $language_obj,
-  ));
+  );
 
-  // Evalute PHP.
+  // Evaluate PHP.
   $settings = _auto_entitylabel_get_settings($entity, $entity_type);
   if (variable_get('auto_entitylabel_php_' . $settings['key'], 0)) {
-    $output = auto_entitylabel_eval($output, $entity, $language);
+    if (_auto_entitylabel_php_tokenizer_available()) {
+      $code = _auto_entitylabel_php_token_replace($pattern, $token_data, $options);
+      if ($code === FALSE) {
+        // A token is used where no escaping can keep its value as data, such
+        // as a name or the start of a heredoc line, so the pattern is not used
+        // at all.
+        watchdog('auto_entitylabel', 'The PHP label pattern for %key was not evaluated because it uses a token where its value cannot be kept as data.', array('%key' => $settings['key']), WATCHDOG_ERROR);
+        if (user_access('use PHP for label patterns')) {
+          drupal_set_message(t('The PHP label pattern for %key was not evaluated because it uses a token where its value cannot be kept as data, so the label was left empty.', array('%key' => $settings['key'])), 'error');
+        }
+        $output = '';
+      }
+      else {
+        $output = auto_entitylabel_eval($code, $entity, $language);
+      }
+    }
+    else {
+      // Without the tokenizer the pattern cannot be parsed, so there is no
+      // safe way to combine its tokens with PHP. Evaluating first and
+      // replacing tokens in the output is not safe either, as it would expand
+      // tokens found in user data the code returns, so the pattern is not
+      // used at all.
+      watchdog('auto_entitylabel', 'The PHP label pattern for %key was not evaluated because the PHP tokenizer extension is not available.', array('%key' => $settings['key']), WATCHDOG_ERROR);
+      if (user_access('use PHP for label patterns')) {
+        drupal_set_message(t('The PHP label pattern for %key was not evaluated because the PHP tokenizer extension is not available, so the label was left empty.', array('%key' => $settings['key'])), 'error');
+      }
+      $output = '';
+    }
+  }
+  else {
+    // Replace tokens.
+    $output = token_replace($pattern, $token_data, $options);
   }
 
   // Strip tags.
@@ -429,6 +460,318 @@ function _auto_entitylabel_patternprocessor($pattern, $entity, $entity_type, $la
     }
   }
   return $output;
+}
+
+/**
+ * Returns whether the PHP tokenizer is available to parse PHP label patterns.
+ *
+ * @return bool
+ *   TRUE if token_get_all() can be used.
+ */
+function _auto_entitylabel_php_tokenizer_available() {
+  $available = &drupal_static(__FUNCTION__);
+  if (!isset($available)) {
+    $available = function_exists('token_get_all');
+  }
+  return $available;
+}
+
+/**
+ * Replaces tokens in a PHP label pattern without letting their values run.
+ *
+ * Token values may hold user input, such as field values or a comment body,
+ * so they must never become part of the evaluated code. Each value is written
+ * into the pattern escaped for the place its token occupies: inside a PHP
+ * string it is escaped for that kind of string, in bare PHP code it becomes a
+ * string literal, in comments, shell execution (backtick) strings and variables
+ * parsed inside strings it is dropped, and outside of the PHP tags it is printed through a string literal.
+ * Tokens therefore keep working inside the PHP logic of a pattern, while their
+ * values are only ever data. In bare PHP code a token must stand on its own as
+ * a value: where its value would become a function, variable, property or
+ * class name, the pattern is refused.
+ *
+ * @param string $pattern
+ *   The label pattern, which may contain PHP code and tokens.
+ * @param array $data
+ *   The token data, as passed to token_replace().
+ * @param array $options
+ *   The token options, as passed to token_replace().
+ *
+ * @return string|false
+ *   The pattern with the tokens replaced, ready for auto_entitylabel_eval(), or
+ *   FALSE if a token is used where its value would become a name.
+ */
+function _auto_entitylabel_php_token_replace($pattern, array $data, array $options) {
+  $text_tokens = token_scan($pattern);
+  if (empty($text_tokens)) {
+    return $pattern;
+  }
+
+  // Generate the values the same way token_replace() does.
+  $replacements = array();
+  foreach ($text_tokens as $type => $tokens) {
+    $replacements += token_generate($type, $tokens, $data, $options);
+    if (!empty($options['clear'])) {
+      $replacements += array_fill_keys($tokens, '');
+    }
+  }
+  if (empty($replacements)) {
+    return $pattern;
+  }
+
+  // Swap every token for a placeholder that PHP parses as a single identifier,
+  // so the tokenizer tells us in which context each token appears. The number
+  // is closed by a second "x", so that a placeholder followed by a digit in the
+  // pattern cannot be read as a placeholder with a longer number.
+  $nonce = drupal_hash_base64(drupal_random_bytes(16));
+  $nonce = preg_replace('/[^a-zA-Z0-9]/', '', $nonce);
+  $placeholders = array();
+  $values = array();
+  $i = 0;
+  foreach ($replacements as $token => $value) {
+    $placeholder = 'AutoEntityLabelToken' . $nonce . 'x' . $i++ . 'x';
+    $placeholders[$token] = $placeholder;
+    $values[$placeholder] = (string) $value;
+  }
+  $code = strtr($pattern, $placeholders);
+
+  $output = '';
+  $heredoc = FALSE;
+  $backtick = FALSE;
+  $double_quote = FALSE;
+  $php_tokens = token_get_all($code);
+  foreach ($php_tokens as $index => $php_token) {
+    if (!is_array($php_token)) {
+      if ($php_token == '`') {
+        $backtick = !$backtick;
+      }
+      elseif ($php_token == '"') {
+        $double_quote = !$double_quote;
+      }
+      $output .= $php_token;
+      continue;
+    }
+    list($id, $text) = $php_token;
+    if ($id == T_START_HEREDOC) {
+      $heredoc = strpos($text, "'") !== FALSE ? 'nowdoc' : 'heredoc';
+    }
+    elseif ($id == T_END_HEREDOC) {
+      $heredoc = FALSE;
+    }
+    if (strpos($text, 'AutoEntityLabelToken' . $nonce) === FALSE) {
+      $output .= $text;
+      continue;
+    }
+
+    // In a string with variable parsing, a placeholder outside of the string
+    // text is part of a variable, such as "$[node:title]", where no escaping
+    // can keep a value inside the string.
+    $interpolated = ($double_quote || $backtick || $heredoc == 'heredoc') && $id != T_ENCAPSED_AND_WHITESPACE;
+
+    // In bare PHP code the placeholder must be a token of its own that is used
+    // as a value. Anywhere else, such as "${[node:title]}", "[node:title]()",
+    // "$entity->{[node:title]}" or "[node:title]::x()", the value would become
+    // a name, so the pattern is refused.
+    if (!$interpolated && !in_array($id, array(T_INLINE_HTML, T_COMMENT, T_DOC_COMMENT, T_CONSTANT_ENCAPSED_STRING, T_ENCAPSED_AND_WHITESPACE))) {
+      if ($id != T_STRING || !isset($values[$text]) || _auto_entitylabel_php_token_is_name($php_tokens, $index)) {
+        return FALSE;
+      }
+    }
+
+    // In a string with escapes, an odd number of backslashes in the pattern
+    // right before a placeholder would pair with the backslash that escapes
+    // the value's first character, such as "\[node:title]" with a value that
+    // starts with a quote, which would end the string, so the pattern is
+    // refused.
+    $string_with_escapes = $id == T_CONSTANT_ENCAPSED_STRING
+      || ($id == T_ENCAPSED_AND_WHITESPACE && !$backtick && $heredoc != 'nowdoc');
+    if (!$interpolated && $string_with_escapes && _auto_entitylabel_php_token_after_backslash($text, array_keys($values))) {
+      return FALSE;
+    }
+
+    // In a heredoc or nowdoc, a value at the start of a line, after optional
+    // indentation, could begin with the closing identifier and end the string,
+    // such as "EOT.print(7 * 191);//", so the pattern is refused.
+    if (!$interpolated && $id == T_ENCAPSED_AND_WHITESPACE && $heredoc && _auto_entitylabel_php_token_at_line_start($output, $text, array_keys($values))) {
+      return FALSE;
+    }
+
+    $escaped = array();
+    foreach ($values as $placeholder => $value) {
+      if ($interpolated) {
+        $escaped[$placeholder] = '';
+        continue;
+      }
+      switch ($id) {
+        case T_INLINE_HTML:
+          // Text outside of the PHP tags is printed as it is, so only the
+          // values need protecting; the whole text goes out as a literal.
+          $escaped[$placeholder] = $value;
+          break;
+
+        case T_COMMENT:
+        case T_DOC_COMMENT:
+          // A value could end the comment, so leave it out.
+          $escaped[$placeholder] = '';
+          break;
+
+        case T_CONSTANT_ENCAPSED_STRING:
+          $quote = ltrim($text, 'bB');
+          $escaped[$placeholder] = $quote[0] == '"' ? addcslashes($value, "\0..\37\\\"\$") : addcslashes($value, "\\'");
+          break;
+
+        case T_ENCAPSED_AND_WHITESPACE:
+          if ($backtick) {
+            // A value in a shell command would reach the shell, and the
+            // backtick is not escaped like the other string delimiters, so
+            // leave it out.
+            $escaped[$placeholder] = '';
+          }
+          elseif ($heredoc == 'nowdoc') {
+            // A nowdoc has no escapes; without line breaks the value cannot
+            // reach the closing identifier.
+            $escaped[$placeholder] = str_replace(array("\r", "\n"), ' ', $value);
+          }
+          elseif ($heredoc == 'heredoc') {
+            $escaped[$placeholder] = str_replace('{', '\x7b', addcslashes($value, "\0..\37\\\$"));
+          }
+          else {
+            $escaped[$placeholder] = str_replace('{', '\x7b', addcslashes($value, "\0..\37\\\"\$"));
+          }
+          break;
+
+        default:
+          // Bare PHP code: the value becomes a string literal.
+          $escaped[$placeholder] = var_export($value, TRUE);
+      }
+    }
+    $text = strtr($text, $escaped);
+    if ($id == T_INLINE_HTML) {
+      $text = '<?php print ' . var_export($text, TRUE) . '; ?>';
+    }
+    $output .= $text;
+  }
+  return $output;
+}
+
+/**
+ * Checks whether a PHP token is in the position of a name.
+ *
+ * @param array $php_tokens
+ *   The tokens of a PHP label pattern, as returned by token_get_all().
+ * @param int $index
+ *   The index of the token to check.
+ *
+ * @return bool
+ *   TRUE if a string literal in place of the token would be used as the name
+ *   of a function, variable, property or class.
+ */
+function _auto_entitylabel_php_token_is_name(array $php_tokens, $index) {
+  $name_prefixes = array('$', T_OBJECT_OPERATOR, T_DOUBLE_COLON, T_NEW);
+  if (defined('T_NULLSAFE_OBJECT_OPERATOR')) {
+    $name_prefixes[] = T_NULLSAFE_OBJECT_OPERATOR;
+  }
+
+  $previous = _auto_entitylabel_php_token_neighbor($php_tokens, $index, -1);
+  if (in_array($previous['id'], $name_prefixes, TRUE)) {
+    return TRUE;
+  }
+  // "${...}", "->{...}" and "::{...}" take a name from an expression.
+  if ($previous['id'] === '{') {
+    $before = _auto_entitylabel_php_token_neighbor($php_tokens, $previous['index'], -1);
+    if (in_array($before['id'], $name_prefixes, TRUE)) {
+      return TRUE;
+    }
+  }
+
+  // Closing parentheses are skipped, as "([node:title])()" calls the value too.
+  $next = _auto_entitylabel_php_token_neighbor($php_tokens, $index, 1);
+  while ($next['id'] === ')') {
+    $next = _auto_entitylabel_php_token_neighbor($php_tokens, $next['index'], 1);
+  }
+  return in_array($next['id'], array('(', T_DOUBLE_COLON), TRUE);
+}
+
+/**
+ * Checks whether a placeholder starts a line, after optional indentation.
+ *
+ * @param string $before
+ *   The code that comes before the text.
+ * @param string $text
+ *   The text of a PHP string token.
+ * @param array $placeholders
+ *   The placeholders to look for.
+ *
+ * @return bool
+ *   TRUE if any placeholder has only spaces or tabs before it on its line.
+ */
+function _auto_entitylabel_php_token_at_line_start($before, $text, array $placeholders) {
+  foreach ($placeholders as $placeholder) {
+    $offset = 0;
+    while (($position = strpos($text, $placeholder, $offset)) !== FALSE) {
+      $line = $before . substr($text, 0, $position);
+      $line = substr($line, max(strrpos($line, "\n"), strrpos($line, "\r")));
+      if (trim($line, " \t\r\n") === '') {
+        return TRUE;
+      }
+      $offset = $position + strlen($placeholder);
+    }
+  }
+  return FALSE;
+}
+
+/**
+ * Checks whether a placeholder in a string comes right after a backslash.
+ *
+ * @param string $text
+ *   The text of a PHP string token.
+ * @param array $placeholders
+ *   The placeholders to look for.
+ *
+ * @return bool
+ *   TRUE if any placeholder comes right after an odd number of backslashes.
+ */
+function _auto_entitylabel_php_token_after_backslash($text, array $placeholders) {
+  foreach ($placeholders as $placeholder) {
+    $offset = 0;
+    while (($position = strpos($text, $placeholder, $offset)) !== FALSE) {
+      $backslashes = 0;
+      while ($position - $backslashes > 0 && $text[$position - $backslashes - 1] == '\\') {
+        $backslashes++;
+      }
+      if ($backslashes % 2) {
+        return TRUE;
+      }
+      $offset = $position + strlen($placeholder);
+    }
+  }
+  return FALSE;
+}
+
+/**
+ * Finds the nearest PHP token before or after a token, skipping whitespace.
+ *
+ * @param array $php_tokens
+ *   The tokens of a PHP label pattern, as returned by token_get_all().
+ * @param int $index
+ *   The index of the token to start from.
+ * @param int $step
+ *   -1 to look backwards, 1 to look forwards.
+ *
+ * @return array
+ *   An array with the 'index' of the token found and its 'id', which is the
+ *   token constant or the character for single character tokens. Both are NULL
+ *   if there is no such token.
+ */
+function _auto_entitylabel_php_token_neighbor(array $php_tokens, $index, $step) {
+  $skip = array(T_WHITESPACE, T_COMMENT, T_DOC_COMMENT);
+  for ($i = $index + $step; isset($php_tokens[$i]); $i += $step) {
+    $id = is_array($php_tokens[$i]) ? $php_tokens[$i][0] : $php_tokens[$i];
+    if (!in_array($id, $skip, TRUE)) {
+      return array('index' => $i, 'id' => $id);
+    }
+  }
+  return array('index' => NULL, 'id' => NULL);
 }
 
 /**
