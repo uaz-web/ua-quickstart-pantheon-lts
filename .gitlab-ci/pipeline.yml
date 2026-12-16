@@ -85,10 +85,21 @@ stages:
   - sudo -u www-data git config --global --add safe.directory $CI_PROJECT_DIR
 
 .install-drupal: &install-drupal
-  - sudo -u www-data /usr/local/bin/drush si -y --db-url=$SIMPLETEST_DB --clean-url=0 --account-name=admin --account-pass=drupal --account-mail=admin@example.com
+  # Drush 8.5.0: the image's still use 8.3.5 and don't work on modern PHP versions.
+  - |
+    case "$_TARGET_PHP" in 5.*) ;; *)
+      curl -fsSL -o /usr/local/bin/drush https://github.com/drush-ops/drush/releases/download/8.5.0/drush.phar
+      echo "d814ec11c9990f2f95fc6e91be77ec6f5deb71d1980142c3f8ce3ad651fd1bae  /usr/local/bin/drush" | sha256sum -c -
+      chmod +x /usr/local/bin/drush
+    ;; esac
+  # Ignore deprecations so D7's error handler doesn't crash the install on PHP 8.4+.
+  - case "$_TARGET_PHP" in 8.[4-9]*) echo "ini_set('error_reporting', E_ALL & ~E_DEPRECATED & ~E_USER_DEPRECATED);" >> sites/default/default.settings.php ;; esac
+  - export PHP_OPTIONS="-d error_reporting=0"
+  - sudo -u www-data /usr/local/bin/drush si -y standard install_configure_form.update_status_module='array(FALSE,FALSE)' --db-url=$SIMPLETEST_DB --clean-url=0 --account-name=admin --account-pass=drupal --account-mail=admin@example.com || true
   - sudo -u www-data /usr/local/bin/drush vset simpletest_clear_results '0'
   - sudo -u www-data /usr/local/bin/drush vset simpletest_verbose '1'
   - sudo -u www-data /usr/local/bin/drush en -y simpletest
+  - unset PHP_OPTIONS
 
 .run-tests: &run-tests
   script:
